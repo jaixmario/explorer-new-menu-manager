@@ -1090,11 +1090,17 @@ impl eframe::App for SetupApp {
 }
 
 fn main() -> eframe::Result<()> {
+    let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_title("Explorer New Menu Manager Setup")
+        .with_inner_size(Vec2::new(580.0, 520.0))
+        .with_min_inner_size(Vec2::new(540.0, 480.0));
+
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/app_icon.png")) {
+        viewport = viewport.with_icon(icon);
+    }
+
     let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("Explorer New Menu Manager Setup")
-            .with_inner_size(Vec2::new(580.0, 520.0))
-            .with_min_inner_size(Vec2::new(540.0, 480.0)),
+        viewport,
         ..Default::default()
     };
 
