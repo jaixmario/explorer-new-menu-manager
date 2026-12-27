@@ -26,6 +26,7 @@ use eframe::egui::{
     Layout, Margin, Rect, RichText, Sense, Stroke, Vec2, pos2,
 };
 use std::path::Path;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
@@ -288,6 +289,18 @@ pub struct ExplorerMenuApp {
 
     // Modal confirmation
     confirm_modal: Option<ConfirmAction>,
+
+    // Non-blocking background tasks (keeps UI always responsive)
+    bg_tx: Sender<BgEvent>,
+    bg_rx: Receiver<BgEvent>,
+    is_scanning: bool,
+    is_busy: bool,
+}
+
+enum BgEvent {
+    EntriesLoaded(Result<Vec<ExtensionEntry>, String>),
+    ExplorerRestarted(Result<(), String>),
+    ElevatedLaunched(Result<(), String>),
 }
 
 impl ExplorerMenuApp {
@@ -299,6 +312,7 @@ impl ExplorerMenuApp {
         let light_theme = windows_prefers_light_theme();
         let _ = ensure_app_dirs();
 
+        let (bg_tx, bg_rx) = mpsc::channel();
         let mut app = Self {
             win_info,
             is_elevated: elevated,
@@ -338,6 +352,10 @@ impl ExplorerMenuApp {
             loaded_profile: None,
             loaded_profile_path: None,
             confirm_modal: None,
+            bg_tx,
+            bg_rx,
+            is_scanning: false,
+            is_busy: false,
         };
 
         app.log(
@@ -444,15 +462,88 @@ impl ExplorerMenuApp {
     }
 
     fn reload_entries(&mut self) {
-        match scan_all_entries() {
-            Ok(entries) => {
-                let n = entries.len();
-                self.entries = entries;
-                self.log(AuditLevel::Info, format!("Scanned registry: {n} ShellNew entries."));
-            }
-            Err(e) => {
-                self.log(AuditLevel::Error, format!("Scan failed: {e}"));
-                self.notify(InfoSeverity::Error, format!("Scan failed: {e}"), false);
+        if self.is_scanning {
+            return;
+        }
+        self.is_scanning = true;
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            let res = scan_all_entries().map_err(|e| e.to_string());
+            let _ = tx.send(BgEvent::EntriesLoaded(res));
+        });
+    }
+
+    fn start_restart_explorer(&mut self, ctx: egui::Context) {
+        if self.is_busy {
+            return;
+        }
+        self.is_busy = true;
+        self.notify(InfoSeverity::Info, "Restarting Windows Explorer...", false);
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            let res = restart_explorer().map_err(|e| e.to_string());
+            let _ = tx.send(BgEvent::ExplorerRestarted(res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_elevate(&mut self, ctx: egui::Context) {
+        if self.is_busy {
+            return;
+        }
+        self.is_busy = true;
+        self.notify(InfoSeverity::Info, "Waiting for administrator prompt...", false);
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            let res = relaunch_as_admin().map_err(|e| e.to_string());
+            let _ = tx.send(BgEvent::ElevatedLaunched(res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_bg_events(&mut self, ctx: &egui::Context) {
+        let mut events = Vec::new();
+        while let Ok(ev) = self.bg_rx.try_recv() {
+            events.push(ev);
+        }
+        if self.is_scanning || self.is_busy {
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+        }
+        for ev in events {
+            match ev {
+                BgEvent::EntriesLoaded(res) => {
+                    self.is_scanning = false;
+                    match res {
+                        Ok(entries) => {
+                            let n = entries.len();
+                            self.entries = entries;
+                            self.log(AuditLevel::Info, format!("Scanned registry: {n} ShellNew entries."));
+                        }
+                        Err(e) => {
+                            self.log(AuditLevel::Error, format!("Scan failed: {e}"));
+                            self.notify(InfoSeverity::Error, format!("Scan failed: {e}"), false);
+                        }
+                    }
+                }
+                BgEvent::ExplorerRestarted(res) => {
+                    self.is_busy = false;
+                    match res {
+                        Ok(()) => {
+                            self.log(AuditLevel::Success, "Explorer restarted.");
+                            self.notify(InfoSeverity::Success, "Windows Explorer restarted.", false);
+                        }
+                        Err(e) => {
+                            self.notify(InfoSeverity::Error, format!("Restart failed: {e}"), false);
+                        }
+                    }
+                }
+                BgEvent::ElevatedLaunched(res) => {
+                    self.is_busy = false;
+                    match res {
+                        Ok(()) => self.notify(InfoSeverity::Info, "Launched elevated window.", false),
+                        Err(e) => self.notify(InfoSeverity::Error, e, false),
+                    }
+                }
             }
         }
     }
@@ -479,14 +570,25 @@ impl ExplorerMenuApp {
         Self::card_frame(self.palette()).show(ui, add);
     }
 
+    /// Compact fixed-height WinUI 3 status pill (never stretches vertically inside tall rows).
     fn badge(&self, ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32) {
-        egui::Frame::new()
-            .fill(bg)
-            .corner_radius(CornerRadius::same(4))
-            .inner_margin(Margin::symmetric(7, 2))
-            .show(ui, |ui| {
-                ui.label(RichText::new(text).size(10.5).strong().color(fg));
-            });
+        let font = egui::FontId::proportional(11.0);
+        let galley = ui.painter().layout_no_wrap(text.to_string(), font.clone(), fg);
+        let pad_x = 8.0;
+        let height = 22.0;
+        let min_w = if text.len() <= 2 { 34.0 } else { 0.0 };
+        let size = Vec2::new((galley.size().x + pad_x * 2.0).max(min_w), height);
+        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+        if ui.is_rect_visible(rect) {
+            ui.painter().rect_filled(rect, CornerRadius::same(5), bg);
+            ui.painter().text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                text,
+                font,
+                fg,
+            );
+        }
     }
 
     /// Smooth animated Windows 11 ToggleSwitch.
@@ -535,15 +637,74 @@ impl ExplorerMenuApp {
         let p = self.palette();
         let btn = egui::Button::new(
             RichText::new(label)
-                .size(13.0)
+                .size(12.5)
                 .strong()
                 .color(p.text_on_accent()),
         )
         .fill(p.accent)
         .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::same(6))
-        .min_size(Vec2::new(0.0, 30.0));
+        .min_size(Vec2::new(76.0, 30.0));
         ui.add(btn)
+    }
+
+    fn secondary_button(&self, ui: &mut egui::Ui, label: &str) -> egui::Response {
+        let p = self.palette();
+        let btn = egui::Button::new(RichText::new(label).size(12.5).color(p.text))
+            .fill(if p.is_light {
+                Color32::from_rgb(251, 251, 252)
+            } else {
+                Color32::from_rgb(52, 52, 56)
+            })
+            .stroke(Stroke::new(1.0, p.stroke_strong))
+            .corner_radius(CornerRadius::same(6))
+            .min_size(Vec2::new(72.0, 30.0));
+        ui.add(btn)
+    }
+
+    fn row_button(&self, ui: &mut egui::Ui, label: &str, text_color: Option<Color32>) -> egui::Response {
+        let p = self.palette();
+        let fg = text_color.unwrap_or(p.text);
+        let btn = egui::Button::new(RichText::new(label).size(12.0).color(fg))
+            .fill(if p.is_light {
+                Color32::from_rgb(251, 251, 252)
+            } else {
+                Color32::from_rgb(52, 52, 56)
+            })
+            .stroke(Stroke::new(1.0, p.stroke_strong))
+            .corner_radius(CornerRadius::same(6))
+            .min_size(Vec2::new(68.0, 28.0));
+        ui.add(btn)
+    }
+
+    fn tinted_row_button(&self, ui: &mut egui::Ui, label: &str, bg: Color32, fg: Color32) -> egui::Response {
+        let btn = egui::Button::new(RichText::new(label).size(12.0).strong().color(fg))
+            .fill(bg)
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(6))
+            .min_size(Vec2::new(68.0, 28.0));
+        ui.add(btn)
+    }
+
+    /// Razor-sharp vector `+` logo icon, mathematically centered inside its rounded square.
+    fn draw_app_icon(&self, ui: &mut egui::Ui, size: f32) {
+        let p = self.palette();
+        let (icon_rect, _) = ui.allocate_exact_size(Vec2::new(size, size), Sense::hover());
+        ui.painter().rect_filled(icon_rect, CornerRadius::same(7), p.accent);
+        let c = icon_rect.center();
+        let half = size * 0.24;
+        let thickness = (size * 0.08).max(2.0);
+        let fg = p.text_on_accent();
+        ui.painter().rect_filled(
+            Rect::from_center_size(c, Vec2::new(half * 2.0, thickness)),
+            CornerRadius::same(1),
+            fg,
+        );
+        ui.painter().rect_filled(
+            Rect::from_center_size(c, Vec2::new(thickness, half * 2.0)),
+            CornerRadius::same(1),
+            fg,
+        );
     }
 
     /// WinUI 3 NavigationViewItem with animated left accent indicator bar.
@@ -634,11 +795,11 @@ impl ExplorerMenuApp {
                     self.badge(ui, tag, stripe, p.text_on_accent());
                     ui.label(RichText::new(&banner.message).size(12.5).color(p.text));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("Dismiss").clicked() {
+                        if self.row_button(ui, "Dismiss", None).clicked() {
                             self.banner = None;
                         }
                         if banner.offer_undo && self.backups.iter().any(|b| !b.undone) {
-                            if ui.small_button("Undo").clicked() {
+                            if self.row_button(ui, "Undo", None).clicked() {
                                 self.undo_last_change();
                             }
                         }
@@ -997,18 +1158,12 @@ impl ExplorerMenuApp {
                     .inner_margin(Margin::symmetric(12, 16)),
             )
             .show(ui, |ui| {
-                // Brand header
+                // Brand header (vector-centered `+` icon!)
                 ui.horizontal(|ui| {
-                    let (icon_rect, _) = ui.allocate_exact_size(Vec2::new(30.0, 30.0), Sense::hover());
-                    ui.painter().rect_filled(icon_rect, CornerRadius::same(7), p.accent);
-                    ui.painter().text(
-                        icon_rect.center(),
-                        Align2::CENTER_CENTER,
-                        "+",
-                        egui::FontId::proportional(20.0),
-                        p.text_on_accent(),
-                    );
+                    self.draw_app_icon(ui, 32.0);
+                    ui.add_space(2.0);
                     ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
                         ui.label(RichText::new("New Menu").size(14.5).strong());
                         let ver = if self.win_info.is_windows_11 {
                             format!("Windows 11 • {}", self.win_info.build_number)
@@ -1065,29 +1220,24 @@ impl ExplorerMenuApp {
 
                 // Push utility controls to bottom
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
-                    // Privilege pill
+                    // Privilege pill — full width
                     egui::Frame::new()
                         .fill(p.card)
                         .stroke(Stroke::new(1.0, p.stroke))
                         .corner_radius(CornerRadius::same(8))
                         .inner_margin(Margin::symmetric(10, 8))
                         .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 if self.is_elevated {
                                     self.badge(ui, "Admin", p.success_bg, p.success);
-                                    ui.label(RichText::new("Full access").size(11.0).color(p.text_muted));
+                                    ui.label(RichText::new("Full access").size(11.5).color(p.text_muted));
                                 } else {
                                     ui.label(RichText::new("Standard").size(11.5).strong());
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if ui.small_button("Elevate").clicked() {
-                                            match relaunch_as_admin() {
-                                                Ok(()) => self.notify(
-                                                    InfoSeverity::Info,
-                                                    "Launched elevated window.",
-                                                    false,
-                                                ),
-                                                Err(e) => self.notify(InfoSeverity::Error, e.to_string(), false),
-                                            }
+                                        if self.row_button(ui, "Elevate", Some(p.accent)).clicked() {
+                                            let ctx = ui.ctx().clone();
+                                            self.start_elevate(ctx);
                                         }
                                     });
                                 }
@@ -1096,10 +1246,14 @@ impl ExplorerMenuApp {
 
                     ui.add_space(8.0);
 
-                    // Quick Explorer controls
+                    // Quick Explorer controls — exact equal halves, uniform height
+                    let half_w = (ui.available_width() - 8.0) * 0.5;
                     ui.horizontal(|ui| {
+                        let refresh_btn = egui::Button::new(RichText::new("Refresh").size(12.5))
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(Vec2::new(half_w, 30.0));
                         if ui
-                            .add_sized([96.0, 28.0], egui::Button::new("Refresh"))
+                            .add(refresh_btn)
                             .on_hover_text("Rescan registry & notify Explorer")
                             .clicked()
                         {
@@ -1107,8 +1261,11 @@ impl ExplorerMenuApp {
                             self.reload_entries();
                             self.notify(InfoSeverity::Success, "Explorer refreshed.", false);
                         }
+                        let restart_btn = egui::Button::new(RichText::new("Restart").size(12.5))
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(Vec2::new(half_w, 30.0));
                         if ui
-                            .add_sized([96.0, 28.0], egui::Button::new("Restart"))
+                            .add(restart_btn)
                             .on_hover_text("Restart Windows Explorer to reload New menu")
                             .clicked()
                         {
@@ -1237,7 +1394,7 @@ impl ExplorerMenuApp {
                         if self.primary_button(ui, "Add to New Menu").clicked() {
                             trigger_add = true;
                         }
-                        if ui.button("Customize...").clicked() {
+                        if self.secondary_button(ui, "Customize...").clicked() {
                             if !self.quick_ext.trim().is_empty() {
                                 if find_preset(&self.quick_ext).is_some() {
                                     self.form_scope = self.quick_scope;
@@ -1351,7 +1508,7 @@ impl ExplorerMenuApp {
                                 .color(p.warning),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.button("Review & Fix").clicked() {
+                                if self.row_button(ui, "Review & Fix", None).clicked() {
                                     self.filter = EntryFilter::Issues;
                                     self.page = Page::Installed;
                                 }
@@ -1408,7 +1565,7 @@ impl ExplorerMenuApp {
                     .desired_width(240.0)
                     .margin(Margin::symmetric(10, 6)),
             );
-            if !self.search_query.is_empty() && ui.small_button("Clear").clicked() {
+            if !self.search_query.is_empty() && self.row_button(ui, "Clear", None).clicked() {
                 self.search_query.clear();
             }
             ui.add_space(4.0);
@@ -1574,12 +1731,9 @@ impl ExplorerMenuApp {
                                     ui.label(RichText::new(sub).size(11.0).color(p.text_muted));
                                 });
 
-                                // Right-aligned status & actions
+                                // Right-aligned status & uniform-height actions
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui
-                                        .small_button(RichText::new("Remove").color(p.danger))
-                                        .clicked()
-                                    {
+                                    if self.row_button(ui, "Remove", Some(p.danger)).clicked() {
                                         match build_remove_plan(&entry) {
                                             Ok(plan) => {
                                                 self.confirm_modal = Some(ConfirmAction::ApplyPlan {
@@ -1591,24 +1745,14 @@ impl ExplorerMenuApp {
                                         }
                                     }
 
-                                    if ui.small_button("Details").clicked() {
+                                    if self.row_button(ui, "Details", None).clicked() {
                                         self.selected_entry_id = Some(row_id.clone());
                                     }
 
                                     // One-click Win11 fix button when ProgId is missing
                                     if entry.health == RegistryHealth::MissingAssociation {
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new("Fix Win11")
-                                                        .size(11.5)
-                                                        .strong()
-                                                        .color(p.warning),
-                                                )
-                                                .fill(p.warning_bg)
-                                                .stroke(Stroke::NONE)
-                                                .corner_radius(CornerRadius::same(5)),
-                                            )
+                                        if self
+                                            .tinted_row_button(ui, "Fix Win11", p.warning_bg, p.warning)
                                             .on_hover_text("Create a clean ENMM ProgId so Windows 11 displays this item")
                                             .clicked()
                                         {
@@ -1641,7 +1785,7 @@ impl ExplorerMenuApp {
         ui.horizontal(|ui| {
             ui.label(RichText::new(&entry.extension).size(20.0).monospace().strong().color(p.accent));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.small_button("Close").clicked() {
+                if self.row_button(ui, "Close", None).clicked() {
                     self.selected_entry_id = None;
                 }
             });
@@ -1733,7 +1877,7 @@ impl ExplorerMenuApp {
 
             ui.add_space(12.0);
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Edit").clicked() {
+                if self.secondary_button(ui, "Edit").clicked() {
                     self.form_extension = entry.extension.clone();
                     self.form_display_name = entry.display_name.clone();
                     self.form_scope = entry.scope;
@@ -1748,7 +1892,7 @@ impl ExplorerMenuApp {
                     self.page = Page::AddExtension;
                     self.refresh_preview_plan();
                 }
-                if ui.button("Export .reg").clicked() {
+                if self.secondary_button(ui, "Export .reg").clicked() {
                     self.export_entry_reg(entry);
                 }
             });
@@ -1867,18 +2011,8 @@ impl ExplorerMenuApp {
                                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                                 if already_added {
                                                     self.badge(ui, "Added", p.success_bg, p.success);
-                                                } else if ui
-                                                    .add(
-                                                        egui::Button::new(
-                                                            RichText::new("+ Add")
-                                                                .size(11.0)
-                                                                .strong()
-                                                                .color(p.accent),
-                                                        )
-                                                        .fill(p.accent_soft)
-                                                        .stroke(Stroke::NONE)
-                                                        .corner_radius(CornerRadius::same(5)),
-                                                    )
+                                                } else if self
+                                                    .tinted_row_button(ui, "+ Add", p.accent_soft, p.accent)
                                                     .clicked()
                                                 {
                                                     self.quick_add_extension(
@@ -1886,8 +2020,8 @@ impl ExplorerMenuApp {
                                                         self.form_scope,
                                                     );
                                                 }
-                                                if ui
-                                                    .small_button("Edit")
+                                                if self
+                                                    .row_button(ui, "Edit", None)
                                                     .on_hover_text("Load into custom form below")
                                                     .clicked()
                                                 {
@@ -2031,7 +2165,7 @@ impl ExplorerMenuApp {
                                 {
                                     changed = true;
                                 }
-                                if ui.button("Browse...").clicked() {
+                                if self.secondary_button(ui, "Browse...").clicked() {
                                     if let Some(path) = rfd::FileDialog::new()
                                         .set_title("Choose Template File")
                                         .pick_file()
@@ -2113,7 +2247,7 @@ impl ExplorerMenuApp {
                             }
                         }
 
-                        if ui.button("Open Templates Folder").clicked() {
+                        if self.secondary_button(ui, "Open Templates Folder").clicked() {
                             let _ = open_folder_in_explorer(&user_templates_dir());
                         }
                     });
@@ -2171,16 +2305,15 @@ impl ExplorerMenuApp {
                 );
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Open Folder").clicked() {
+                if self.secondary_button(ui, "Open Folder").clicked() {
                     let _ = open_folder_in_explorer(&backups_dir());
                 }
                 let has_undo = self.backups.iter().any(|b| !b.undone);
-                if ui
-                    .add_enabled(has_undo, egui::Button::new("Undo Last Change"))
-                    .clicked()
-                {
-                    self.undo_last_change();
-                }
+                ui.add_enabled_ui(has_undo, |ui| {
+                    if self.secondary_button(ui, "Undo Last Change").clicked() {
+                        self.undo_last_change();
+                    }
+                });
             });
         });
         ui.add_space(10.0);
@@ -2229,13 +2362,13 @@ impl ExplorerMenuApp {
                                 );
                             });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.small_button(RichText::new("Delete").color(p.danger)).clicked() {
+                                if self.row_button(ui, "Delete", Some(p.danger)).clicked() {
                                     self.confirm_modal = Some(ConfirmAction::DeleteBackup(b.id.clone()));
                                 }
-                                if ui.small_button("Export .reg").clicked() {
+                                if self.row_button(ui, "Export .reg", None).clicked() {
                                     self.export_backup_reg(&b);
                                 }
-                                if ui.button("Restore").clicked() {
+                                if self.row_button(ui, "Restore", Some(p.accent)).clicked() {
                                     self.confirm_modal = Some(ConfirmAction::RestoreBackup(b.clone()));
                                 }
                             });
@@ -2309,7 +2442,7 @@ impl ExplorerMenuApp {
                                 }
                             }
                         }
-                        if ui.button("Export .reg...").clicked() {
+                        if self.secondary_button(ui, "Export .reg...").clicked() {
                             self.export_all_entries_reg(self.profile_only_managed);
                         }
                     });
@@ -2329,7 +2462,7 @@ impl ExplorerMenuApp {
                             .color(p.text_muted),
                     );
                     ui.add_space(10.0);
-                    if ui.button("Choose JSON Profile...").clicked() {
+                    if self.secondary_button(ui, "Choose JSON Profile...").clicked() {
                         if let Some(path) = rfd::FileDialog::new()
                             .set_title("Open Extension Profile")
                             .add_filter("JSON Profile", &["json"])
@@ -2391,7 +2524,7 @@ impl ExplorerMenuApp {
                 );
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Clear").clicked() {
+                if self.secondary_button(ui, "Clear").clicked() {
                     self.audit_log.clear();
                 }
             });
@@ -2517,7 +2650,7 @@ impl ExplorerMenuApp {
                             confirm = true;
                             close = true;
                         }
-                        if ui.button("Cancel").clicked() {
+                        if self.secondary_button(ui, "Cancel").clicked() {
                             close = true;
                         }
                     });
@@ -2530,13 +2663,7 @@ impl ExplorerMenuApp {
         if confirm {
             match action {
                 ConfirmAction::ApplyPlan { plan, .. } => self.execute_plan_now(plan),
-                ConfirmAction::RestartExplorer => match restart_explorer() {
-                    Ok(()) => {
-                        self.log(AuditLevel::Success, "Explorer restarted.");
-                        self.notify(InfoSeverity::Success, "Windows Explorer restarted.", false);
-                    }
-                    Err(e) => self.notify(InfoSeverity::Error, format!("Restart failed: {e}"), false),
-                },
+                ConfirmAction::RestartExplorer => self.start_restart_explorer(ctx.clone()),
                 ConfirmAction::RestoreBackup(b) => self.restore_backup_now(&b, false),
                 ConfirmAction::DeleteBackup(id) => match delete_backup(&id) {
                     Ok(()) => {
@@ -2584,6 +2711,7 @@ impl eframe::App for ExplorerMenuApp {
         if !self.theme_applied {
             self.apply_theme(&ctx);
         }
+        self.poll_bg_events(&ctx);
 
         self.render_sidebar(ui);
 

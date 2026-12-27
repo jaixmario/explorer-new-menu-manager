@@ -102,13 +102,26 @@ cargo run
 
 ### Build optimized release executable
 ```powershell
-cargo build --release
+cargo build --release --bin ExplorerNewMenuManager
 ```
 
 The standalone release binary will be written to:
 ```text
 target\release\ExplorerNewMenuManager.exe
 ```
+
+### Build the WinUI 3 Installer (`ExplorerNewMenuManager-Setup.exe`)
+First build `ExplorerNewMenuManager.exe` in release mode (above), then build the self-contained installer that embeds it:
+```powershell
+cargo build --release --features installer --bin ExplorerNewMenuManager-Setup
+```
+
+The standalone Setup installer will be written to:
+```text
+target\release\ExplorerNewMenuManager-Setup.exe
+```
+
+It asks where to install (defaulting to `%LOCALAPPDATA%\Programs\ExplorerNewMenuManager` for standard users or `C:\Program Files\ExplorerNewMenuManager` when run as Administrator), creates Start Menu & Desktop shortcuts, registers in **Windows Installed Apps** (with a real `Uninstall.exe`), and uses a matching WinUI 3 Dark/Light wizard.
 
 You can copy `ExplorerNewMenuManager.exe` anywhere on your PC and run it directly — no installer, runtime, or background service is required.
 
