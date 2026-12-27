@@ -1,6 +1,6 @@
 [package]
 name = "explorer-new-menu-manager"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 description = "Native Windows desktop app to manage file types in File Explorer's right-click -> New context menu"
 license = "MIT"
