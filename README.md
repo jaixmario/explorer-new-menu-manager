@@ -33,7 +33,7 @@ Customizing Windows Explorer's **Right-Click → New** (`ShellNew`) menu normall
 | **Windows 11 Aware** | Scans `.ext\ShellNew` and ProgId-scoped `.ext\<ProgId>\ShellNew` keys and offers a one-click **Fix Win11** button for missing ProgId associations |
 | **Safe & 100% Reversible** | Automatic pre-change recursive backups, one-click **Undo**, **Dry-Run Mode**, overwrite confirmation, and live post-apply registry verification |
 | **Standard User First** | Runs as `asInvoker`; `HKCU` edits need no admin prompt, and UAC elevation is requested only for `HKLM` |
-| **Portable or Installer** | Single ~8.7 MB portable `.exe` **or** self-contained WinUI 3 Setup Wizard with custom folder picker, shortcuts, and uninstaller |
+| **Portable or Installer** | Single ~5.2 MB portable `.exe` **or** ~7.5 MB self-contained WinUI 3 Setup Wizard with custom folder picker, shortcuts, and uninstaller |
 
 ---
 

@@ -23,12 +23,17 @@ const PUBLISHER: &str = "Explorer New Menu Manager";
 const UNINSTALL_REG_PATH: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Uninstall\ExplorerNewMenuManager";
 
-/// Embedded release binary of ExplorerNewMenuManager.exe (built first via `cargo build --release`).
+/// Compressed release binary of ExplorerNewMenuManager.exe (deflated before building Setup).
 #[cfg(windows)]
-const APP_PAYLOAD: &[u8] = include_bytes!("../target/release/ExplorerNewMenuManager.exe");
+const APP_PAYLOAD_DEFLATED: &[u8] = include_bytes!("../target/release/payload.deflate");
 
 #[cfg(not(windows))]
-const APP_PAYLOAD: &[u8] = &[];
+const APP_PAYLOAD_DEFLATED: &[u8] = &[];
+
+fn decompress_payload() -> Result<Vec<u8>, String> {
+    miniz_oxide::inflate::decompress_to_vec(APP_PAYLOAD_DEFLATED)
+        .map_err(|e| format!("Failed to unpack embedded app payload: {e:?}"))
+}
 
 // ---------------------------------------------------------------------------
 // Minimal Win32 helpers (elevation, theme, Uninstall key, relaunch)
@@ -368,6 +373,21 @@ fn load_win_fonts(ctx: &egui::Context) {
             }
         }
     }
+    for path in [r"C:\Windows\Fonts\CascadiaMono.ttf", r"C:\Windows\Fonts\consola.ttf"] {
+        if Path::new(path).is_file() {
+            if let Ok(bytes) = fs::read(path) {
+                fonts
+                    .font_data
+                    .insert("win_mono".to_owned(), Arc::new(FontData::from_owned(bytes)));
+                fonts
+                    .families
+                    .entry(FontFamily::Monospace)
+                    .or_default()
+                    .insert(0, "win_mono".to_owned());
+                break;
+            }
+        }
+    }
     ctx.set_fonts(fonts);
 }
 
@@ -593,12 +613,21 @@ impl SetupApp {
 
             let _ = tx.send(WorkerMsg::Progress {
                 fraction: 0.35,
-                status: format!("Extracting {APP_EXE}..."),
+                status: format!("Unpacking {APP_EXE}..."),
             });
             ctx.request_repaint();
 
+            let payload_bytes = match decompress_payload() {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = tx.send(WorkerMsg::InstallError(e));
+                    ctx.request_repaint();
+                    return;
+                }
+            };
+            let payload_len = payload_bytes.len();
             let exe_path = target_dir.join(APP_EXE);
-            if let Err(e) = fs::write(&exe_path, APP_PAYLOAD) {
+            if let Err(e) = fs::write(&exe_path, &payload_bytes) {
                 let _ = tx.send(WorkerMsg::InstallError(format!(
                     "Could not write {APP_EXE}. If it is currently running, close it and retry. ({e})"
                 )));
@@ -647,7 +676,7 @@ impl SetupApp {
                     status: "Registering in Windows Installed Apps...".to_string(),
                 });
                 ctx.request_repaint();
-                let size_kb = (APP_PAYLOAD.len() / 1024).max(1) as u32;
+                let size_kb = (payload_len / 1024).max(1) as u32;
                 let all_users = is_protected_path(&target_dir) && elevated;
                 match win::write_uninstall_entry(
                     all_users,
@@ -1014,9 +1043,9 @@ impl eframe::App for SetupApp {
                                         });
 
                                         ui.add_space(4.0);
-                                        let size_mb = (APP_PAYLOAD.len() as f64) / (1024.0 * 1024.0);
+                                        let size_mb = (APP_PAYLOAD_DEFLATED.len() as f64 * 2.2) / (1024.0 * 1024.0);
                                         ui.label(
-                                            RichText::new(format!("Required space: {size_mb:.1} MB"))
+                                            RichText::new(format!("Estimated installed size: ~{size_mb:.1} MB"))
                                                 .size(11.5)
                                                 .color(muted),
                                         );

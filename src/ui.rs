@@ -291,9 +291,11 @@ pub struct ExplorerMenuApp {
     confirm_modal: Option<ConfirmAction>,
 
     // Non-blocking background tasks (keeps UI always responsive)
+    egui_ctx: egui::Context,
     bg_tx: Sender<BgEvent>,
     bg_rx: Receiver<BgEvent>,
     is_scanning: bool,
+    pending_rescan: bool,
     is_busy: bool,
 }
 
@@ -352,9 +354,11 @@ impl ExplorerMenuApp {
             loaded_profile: None,
             loaded_profile_path: None,
             confirm_modal: None,
+            egui_ctx: cc.egui_ctx.clone(),
             bg_tx,
             bg_rx,
             is_scanning: false,
+            pending_rescan: false,
             is_busy: false,
         };
 
@@ -463,13 +467,18 @@ impl ExplorerMenuApp {
 
     fn reload_entries(&mut self) {
         if self.is_scanning {
+            // Do not drop reload requests made while a scan is in flight
+            self.pending_rescan = true;
             return;
         }
+        self.pending_rescan = false;
         self.is_scanning = true;
         let tx = self.bg_tx.clone();
+        let ctx = self.egui_ctx.clone();
         std::thread::spawn(move || {
             let res = scan_all_entries().map_err(|e| e.to_string());
             let _ = tx.send(BgEvent::EntriesLoaded(res));
+            ctx.request_repaint();
         });
     }
 
@@ -523,6 +532,10 @@ impl ExplorerMenuApp {
                             self.log(AuditLevel::Error, format!("Scan failed: {e}"));
                             self.notify(InfoSeverity::Error, format!("Scan failed: {e}"), false);
                         }
+                    }
+                    // Immediately re-scan if another change finished during the previous scan
+                    if self.pending_rescan {
+                        self.reload_entries();
                     }
                 }
                 BgEvent::ExplorerRestarted(res) => {
@@ -925,6 +938,93 @@ impl ExplorerMenuApp {
                 }
             }
             Err(e) => self.notify(InfoSeverity::Error, e.to_string(), false),
+        }
+    }
+
+    /// Applies multiple plans cleanly, then notifies Explorer & rescans once AFTER all writes finish.
+    fn execute_plans_batch(&mut self, plans: Vec<ChangePlan>, label: &str) {
+        if plans.is_empty() {
+            return;
+        }
+        let mut applied = 0usize;
+        let mut failed = 0usize;
+
+        for plan in plans {
+            if plan.requires_admin && !self.is_elevated && !self.dry_run {
+                self.log(
+                    AuditLevel::Warning,
+                    format!("Skipped '{}': administrator privileges required for HKLM.", plan.title),
+                );
+                failed += 1;
+                continue;
+            }
+            if self.dry_run {
+                self.log(
+                    AuditLevel::DryRun,
+                    format!("[DRY-RUN] {} ({} operations).", plan.title, plan.operations.len()),
+                );
+                applied += 1;
+                continue;
+            }
+            match apply_plan(&plan, false, self.is_elevated) {
+                Ok(Some(backup)) => {
+                    let report = verify_plan(&plan);
+                    if report.passed {
+                        self.log(
+                            AuditLevel::Success,
+                            format!("Applied & verified '{}' (backup {}).", plan.title, backup.id),
+                        );
+                    } else {
+                        self.log(
+                            AuditLevel::Warning,
+                            format!("Applied '{}' with verification warnings.", plan.title),
+                        );
+                    }
+                    self.last_verification = Some((plan.title.clone(), report));
+                    applied += 1;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    self.log(AuditLevel::Error, format!("Failed '{}': {e}", plan.title));
+                    failed += 1;
+                }
+            }
+        }
+
+        if self.dry_run {
+            self.notify(
+                InfoSeverity::Info,
+                format!("Dry-run simulated {applied} item(s) for {label}."),
+                false,
+            );
+            return;
+        }
+
+        if applied > 0 {
+            notify_shell_associations_changed();
+            self.reload_backups();
+            // Always run a fresh scan after the entire batch finishes writing
+            self.reload_entries();
+            let msg = if failed > 0 {
+                format!("Added {applied} item(s) from {label} ({failed} skipped/failed).")
+            } else {
+                format!("Added {applied} item(s) from {label} — Installed list updated.")
+            };
+            self.notify(
+                if failed > 0 {
+                    InfoSeverity::Warning
+                } else {
+                    InfoSeverity::Success
+                },
+                msg,
+                true,
+            );
+        } else if failed > 0 {
+            self.notify(
+                InfoSeverity::Error,
+                format!("Could not apply {label} ({failed} failed). Check Activity Log."),
+                false,
+            );
         }
     }
 
@@ -2673,32 +2773,30 @@ impl ExplorerMenuApp {
                     Err(e) => self.notify(InfoSeverity::Error, e.to_string(), false),
                 },
                 ConfirmAction::ImportProfile(profile) => {
+                    let mut plans = Vec::new();
                     for cfg in &profile.entries {
-                        if let Ok(plan) = build_add_plan(cfg) {
-                            self.execute_plan_now(plan);
+                        match build_add_plan(cfg) {
+                            Ok(plan) => plans.push(plan),
+                            Err(e) => self.log(
+                                AuditLevel::Error,
+                                format!("Skipped {}: {e}", cfg.extension),
+                            ),
                         }
                     }
+                    self.execute_plans_batch(plans, &format!("profile '{}'", profile.name));
                 }
                 ConfirmAction::InstallPack { name, configs } => {
-                    let mut added = 0usize;
+                    let mut plans = Vec::new();
                     for cfg in &configs {
                         match build_add_plan(cfg) {
-                            Ok(plan) => {
-                                self.execute_plan_now(plan);
-                                added += 1;
-                            }
-                            Err(e) => {
-                                self.log(AuditLevel::Error, format!("Skipped {}: {e}", cfg.extension));
-                            }
+                            Ok(plan) => plans.push(plan),
+                            Err(e) => self.log(
+                                AuditLevel::Error,
+                                format!("Skipped {}: {e}", cfg.extension),
+                            ),
                         }
                     }
-                    if !self.dry_run {
-                        self.notify(
-                            InfoSeverity::Success,
-                            format!("Added {added} extensions from {name} pack."),
-                            true,
-                        );
-                    }
+                    self.execute_plans_batch(plans, &format!("{name} pack"));
                 }
             }
         }
